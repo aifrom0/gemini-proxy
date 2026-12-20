@@ -75,8 +75,37 @@ function createGeminiNativeRouter(deps) {
  * - Stream hoàntat -> recordSuccess
  */
 async function streamNative(req, res, requestedModel, body, deps) {
-  const { upstream, pair, estimated, release } = await openNativeStream(requestedModel, body, deps);
   const { stateStore } = deps;
+  // Client ngắt trong giai đoạn MỞ stream (đợi connect + header + chunk đầu, có thể
+  // fallback nhiều cặp) -> abort upstream ngay, trả reservation, không recordSuccess
+  // cho client đã chết (cùng pattern nhánh stream server.js + generateContent ở trên).
+  // Listener PHẢI gắn TRƯỚC await — gắn sau writeHead thì quá muộn (event close đã bắn).
+  const aborter = new AbortController();
+  const onCloseAbort = () => { if (!res.writableEnded) aborter.abort(); };
+  res.on('close', onCloseAbort);
+  let handle;
+  try {
+    handle = await openNativeStream(requestedModel, body, deps, { signal: aborter.signal });
+  } catch (e) {
+    res.off('close', onCloseAbort);
+    // 499 = client đã ngắt (upstream bị huỷ) — không gửi lỗi cho socket đã chết;
+    // lỗi khác rethrow -> caller (.catch) sendGeminiError.
+    if (e.status === 499 || res.destroyed) return;
+    throw e;
+  }
+  const { upstream, pair, estimated, release } = handle;
+  // Race: client ngắt đúng lúc openNativeStream resolve -> trả reservation + huỷ
+  // upstream, KHÔNG writeHead/recordSuccess.
+  if (aborter.signal.aborted || res.destroyed) {
+    res.off('close', onCloseAbort);
+    release();
+    upstream.body.cancel().catch(() => {});
+    return;
+  }
+  // Stream đã MỞ thành công và client còn sống -> gỡ listener open-phase; từ đây
+  // disconnect giữa stream do listener close bên dưới xử lý (hành vi mid-stream
+  // giữ nguyên). Mọi nhánh đều off đúng 1 lần.
+  res.off('close', onCloseAbort);
 
   // Lấy reader TRƯỚC khi ghi header — nếu fail thì trả lỗi JSON được (chưa writeHead)
   let reader;

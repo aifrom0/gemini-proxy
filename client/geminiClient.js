@@ -267,13 +267,19 @@ async function callOpenAI(key, model, openAiBody, options = {}) {
  * - Đọc body lỗi ĐÚNG 1 LẦN rồi giao cho `buildHttpError` (Q3: hỗ trợ body mảng).
  * - Trả object MỚI bọc ReadableStream — KHÔNG gán `res.body`
  *   (Response.body của undici chỉ có getter -> gán bị bỏ qua im lặng).
+ * - `signal` (optional — client ngắt kết nối): nối vào controller nội bộ qua
+ *   `attachExternalAbort`, giữ trong suốt lifetime stream; mọi nhánh catch/check
+ *   xét `signal.aborted` TRƯỚC `timedOut` → ném 499 (`clientAbortedError`) thay vì
+ *   báo nhầm 504 timeout (504 sẽ fallback oan). detach listener khi stream
+ *   close/cancel/error để không leak.
  *
  * @param {(signal: AbortSignal) => Promise<Response>} doFetch
  * @param {number} timeoutMs  // idle timeout sau chunk đầu tiên
  * @param {number} [firstByteMs]  // timeout connect + header + chunk đầu (mặc định = timeoutMs)
+ * @param {AbortSignal} [signal]  // client ngắt -> abort upstream (GeminiError 499)
  * @returns {Promise<{ ok: boolean, status: number, headers: object, body: ReadableStream }>}
  */
-async function fetchSse(doFetch, timeoutMs, firstByteMs) {
+async function fetchSse(doFetch, timeoutMs, firstByteMs, signal) {
   const fbMs = Number(firstByteMs) > 0 ? Number(firstByteMs) : timeoutMs;
   const controller = new AbortController();
   let timedOut = false;
@@ -287,32 +293,53 @@ async function fetchSse(doFetch, timeoutMs, firstByteMs) {
     { status: 504 }
   );
 
+  // Nối signal của client (nếu có) vào controller nội bộ — giống non-stream.
+  // finish() gọi ở MỌI nhánh kết thúc (throw / stream close/cancel/error): clear
+  // timer + detach listener khỏi signal ngoại để không leak.
+  const detachAbort = attachExternalAbort(controller, signal);
+  const finish = () => { clearTimeout(timer); detachAbort(); };
+
+  // Signal đã aborted sẵn -> không gửi request (client đã đi mất)
+  if (signal && signal.aborted) {
+    finish();
+    throw clientAbortedError();
+  }
+
   let res;
   try {
     res = await doFetch(controller.signal);
   } catch (e) {
-    clearTimeout(timer);
+    finish();
+    if (signal && signal.aborted) throw clientAbortedError();
     if (timedOut || e.name === 'AbortError') throw timeoutError();
     throw new GeminiError(`Gemini network error: ${e.message}`, { status: 502 });
   }
+  // Race: abort có thể thắng đúng lúc fetch resolve — check lại trước khi dùng res
+  // (không đọc body lỗi / đợi chunk đầu cho client đã chết).
+  if (signal && signal.aborted) {
+    finish();
+    if (res.body && typeof res.body.cancel === 'function') res.body.cancel().catch(() => {});
+    throw clientAbortedError();
+  }
 
   if (!res.ok) {
-    if (timedOut) { clearTimeout(timer); throw timeoutError(); }
+    if (timedOut) { finish(); throw timeoutError(); }
     let text = '';
     try {
       text = await res.text();
     } catch (e) {
+      if (signal && signal.aborted) { finish(); throw clientAbortedError(); }
       if (timedOut || e.name === 'AbortError') {
-        clearTimeout(timer);
+        finish();
         throw timeoutError();
       }
       logger.warn(`Cannot read error body (HTTP ${res.status}): ${e.message}`);
     }
-    clearTimeout(timer);
+    finish();
     throw buildHttpError(res.status, text);
   }
 
-  if (timedOut) { clearTimeout(timer); throw timeoutError(); }
+  if (timedOut) { finish(); throw timeoutError(); }
 
   // Đọc TRƯỚC chunk đầu dưới timer firstByteMs — điểm then chốt để kịp fallback:
   // nếu upstream treo ở đây thì lỗi ném ra TRƯỚC khi openStream trả pair.
@@ -321,9 +348,16 @@ async function fetchSse(doFetch, timeoutMs, firstByteMs) {
   try {
     first = await reader.read();
   } catch (e) {
-    clearTimeout(timer);
+    finish();
+    if (signal && signal.aborted) throw clientAbortedError();
     if (timedOut || e.name === 'AbortError') throw timeoutError();
     throw new GeminiError(`Gemini network error: ${e.message}`, { status: 502 });
+  }
+  // Race (như trên): abort thắng đúng lúc read resolve — huỷ ngay, không trả stream
+  if (signal && signal.aborted) {
+    finish();
+    reader.cancel().catch(() => {});
+    throw clientAbortedError();
   }
   clearTimeout(timer);
   phase = 'idle';
@@ -334,7 +368,7 @@ async function fetchSse(doFetch, timeoutMs, firstByteMs) {
   // mid-stream cho client nhận lỗi giữa chừng. Vẫn còn kịp vì openStream CHƯA trả pair.
   const inbandError = inbandErrorFromChunk(first.done ? undefined : first.value);
   if (inbandError) {
-    clearTimeout(timer);
+    finish();
     controller.abort();
     reader.cancel().catch(() => {}); // M6: huỷ kết nối upstream, không để treo tới idle timeout
     throw inbandError;
@@ -351,16 +385,17 @@ async function fetchSse(doFetch, timeoutMs, firstByteMs) {
       try {
         const { done, value } = pendingFirst || await reader.read();
         pendingFirst = null;
-        if (done) { clearTimeout(timer); ctrl.close(); return; }
+        if (done) { finish(); ctrl.close(); return; }
         resetIdle();
         ctrl.enqueue(value);
       } catch (err) {
-        clearTimeout(timer);
-        ctrl.error(timedOut ? timeoutError() : err);
+        finish();
+        // Client ngắt mid-stream -> 499 (phân biệt với idle timeout 504)
+        ctrl.error(signal && signal.aborted ? clientAbortedError() : timedOut ? timeoutError() : err);
       }
     },
     cancel(reason) {
-      clearTimeout(timer);
+      finish();
       controller.abort();
       return reader.cancel(reason).catch(() => {});
     },
@@ -374,8 +409,9 @@ async function fetchSse(doFetch, timeoutMs, firstByteMs) {
  * @param {ApiKeyConfig} key
  * @param {ModelConfig} model
  * @param {object} openAiBody  // format OpenAI chat-completions
- * @param {{timeoutMs?: number, firstByteMs?: number}} options
+ * @param {{timeoutMs?: number, firstByteMs?: number, signal?: AbortSignal}} options
  *   firstByteMs: thời gian đợi connect + header + chunk SSE đầu (mặc định = timeoutMs)
+ *   signal: client ngắt -> abort upstream (GeminiError 499, phân biệt với timeout 504)
  * @returns {Promise<{ ok: boolean, status: number, headers: object, body: ReadableStream }>}
  */
 async function callOpenAIStream(key, model, openAiBody, options = {}) {
@@ -389,7 +425,7 @@ async function callOpenAIStream(key, model, openAiBody, options = {}) {
     },
     body: JSON.stringify(body),
     signal,
-  }), timeoutMs, options.firstByteMs);
+  }), timeoutMs, options.firstByteMs, options.signal);
 }
 
 /**
@@ -416,8 +452,9 @@ function buildOpenAiBody(body, model, stream) {
  * Gọi Gemini streaming (SSE). Trả về object mới bọc stream — đọc sẵn chunk đầu
  * (first-byte timeout) rồi reset idle timeout mỗi chunk.
  * KHÔNG trả Response gốc vì Response.body của undici chỉ có getter -> gán bị bỏ qua im lặng.
- * @param {{timeoutMs?: number, firstByteMs?: number}} options — firstByteMs: thời gian
- *   đợi connect + header + chunk SSE đầu (mặc định = timeoutMs)
+ * @param {{timeoutMs?: number, firstByteMs?: number, signal?: AbortSignal}} options — firstByteMs: thời gian
+ *   đợi connect + header + chunk SSE đầu (mặc định = timeoutMs);
+ *   signal: client ngắt -> abort upstream (GeminiError 499, phân biệt với timeout 504)
  * @returns {Promise<{ ok: boolean, status: number, headers: object, body: ReadableStream }>}
  */
 async function callGeminiStream(key, model, geminiRequestBody, options = {}) {
@@ -427,7 +464,7 @@ async function callGeminiStream(key, model, geminiRequestBody, options = {}) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(geminiRequestBody),
     signal,
-  }), timeoutMs, options.firstByteMs);
+  }), timeoutMs, options.firstByteMs, options.signal);
 }
 
 module.exports = { callGemini, callGeminiStream, callOpenAI, callOpenAIStream, Gemini429Error, GeminiError, buildHttpError };

@@ -135,14 +135,37 @@ function createServer({ models, keys, stateStore, config, geminiClient }) {
     }
 
     // ---- streaming: fallback + kiểm tra limit TRƯỚC khi gửi byte đầu (edge case 7) ----
+    // Client ngắt trong giai đoạn MỞ stream (đợi connect + header + chunk đầu, có thể
+    // fallback nhiều cặp) -> abort upstream ngay, trả reservation, không recordSuccess
+    // cho client đã chết (cùng pattern nhánh non-stream ở trên). Listener PHẢI gắn
+    // TRƯỚC await — gắn sau writeHead thì quá muộn (event close đã bắn rồi).
+    const aborter = new AbortController();
+    const onCloseAbort = () => { if (!res.writableEnded) aborter.abort(); };
+    res.on('close', onCloseAbort);
     let handle;
     try {
-      handle = await openStream(agentRequest, deps);
+      handle = await openStream(agentRequest, deps, { signal: aborter.signal });
     } catch (e) {
+      res.off('close', onCloseAbort);
+      // 499 = client đã ngắt (upstream bị huỷ) — không còn ai để trả lỗi
+      if (e.status === 499 || res.destroyed) return;
       logger.warn(`Stream open failed: ${e.message}`);
       return sendError(res, e, config);
     }
     const { upstream, pair, release } = handle;
+    // Race: client ngắt đúng lúc openStream resolve (abort thắng nhưng upstream vẫn
+    // kịp trả chunk đầu) -> trả reservation + huỷ upstream, KHÔNG writeHead/recordSuccess
+    if (aborter.signal.aborted || res.destroyed) {
+      res.off('close', onCloseAbort);
+      release();
+      upstream.body.cancel().catch(() => {});
+      return;
+    }
+    // Stream đã MỞ thành công và client còn sống -> gỡ listener open-phase. Từ đây
+    // disconnect giữa stream do listener close của từng nhánh xử lý (passthrough /
+    // translate bên dưới) — hành vi mid-stream giữ NGUYÊN (AC5). Mọi nhánh đều off
+    // đúng 1 lần: catch open-fail, race-return, hoặc dòng này.
+    res.off('close', onCloseAbort);
     logger.info(`Stream start: key=${pair.key.id} model=${pair.model.name}`);
 
     // openai_compat: passthrough SSE ở mức event — thoughtSignature được roundtrip

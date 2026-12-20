@@ -262,16 +262,17 @@ async function handleRequest(agentRequest, deps, options = {}) {
  * @returns {Promise<{ upstream, pair, estimated, release: () => void }>}
  *  `release` idempotent — caller PHẢI gọi khi stream kết thúc (mọi nhánh).
  */
-async function openStream(agentRequest, deps) {
+async function openStream(agentRequest, deps, options = {}) {
   const { geminiClient, stateStore } = deps;
   const { value: upstream, pair, estimated } = await withFallback(
     agentRequest, deps,
     (p, ctx) => {
       // Sử ctx.openAiBody nếu có (mode openai_compat), ngược lại dùng geminiBody
       const body = ctx.openAiBody || ctx.geminiBody;
-      if (ctx.openAiBody) return geminiClient.callOpenAIStream(p.key, p.model, body, { timeoutMs: ctx.timeoutMs, firstByteMs: ctx.firstByteMs });
-      return geminiClient.callGeminiStream(p.key, p.model, body, { timeoutMs: ctx.timeoutMs, firstByteMs: ctx.firstByteMs });
-    }
+      if (ctx.openAiBody) return geminiClient.callOpenAIStream(p.key, p.model, body, { timeoutMs: ctx.timeoutMs, firstByteMs: ctx.firstByteMs, signal: ctx.signal });
+      return geminiClient.callGeminiStream(p.key, p.model, body, { timeoutMs: ctx.timeoutMs, firstByteMs: ctx.firstByteMs, signal: ctx.signal });
+    },
+    { signal: options.signal }
   );
   let released = false;
   const release = () => {
@@ -314,12 +315,12 @@ async function handleNativeRequest(requestedModel, geminiBody, deps, options = {
  * Caller (router) phải gọi release() mọi nhánh kết thúc.
  * @returns {Promise<{ upstream, pair, estimated, release: () => void }>}
  */
-async function openNativeStream(requestedModel, geminiBody, deps) {
+async function openNativeStream(requestedModel, geminiBody, deps, options = {}) {
   const { geminiClient, stateStore } = deps;
   const { value: upstream, pair, estimated } = await withFallback(
     { model: requestedModel }, deps,
-    (p, ctx) => geminiClient.callGeminiStream(p.key, p.model, ctx.geminiBody, { timeoutMs: ctx.timeoutMs, firstByteMs: ctx.firstByteMs }),
-    { geminiBody }
+    (p, ctx) => geminiClient.callGeminiStream(p.key, p.model, ctx.geminiBody, { timeoutMs: ctx.timeoutMs, firstByteMs: ctx.firstByteMs, signal: ctx.signal }),
+    { geminiBody, signal: options.signal }
   );
   let released = false;
   const release = () => {

@@ -55,6 +55,15 @@ npm start
 - `respect_agent_model: true` để dùng model agent gửi (xoay key trong model đó); mặc định `true` (proxy xoay key trong model đó; đặt `false` để proxy xoay cả danh sách model).
 - Auth: bỏ qua `x-goog-api-key` và `?key=` từ client, chỉ dùng key thật từ config.
 
+### Client ngắt kết nối (Stop/Esc/cancel)
+
+- **Non-stream và stream, cả 3 nhánh (`openai_compat`, `translate`, native `/v1beta`):**
+  client ngắt giữa chừng → proxy abort upstream ngay, **không** tính quota, không set cooldown.
+- **Ngắt trong giai đoạn MỞ stream** (đợi connect + header + chunk SSE đầu — agent bấm Stop
+  trước khi byte đầu về): proxy abort upstream, trả reservation, **không** `recordSuccess`
+  cho client đã chết, không fallback tiếp, không gửi gì thêm (lỗi nội bộ 499).
+- Ngắt **giữa** stream (đã có dữ liệu): stream đóng lại, không ghi `[DONE]`, không tính quota.
+
 ### openai_compat (`upstream_mode` mặc định)
 
 - Body OpenAI của agent được forward **nguyên bản** (chỉ đổi `model` theo cặp proxy đã chọn)
@@ -87,9 +96,10 @@ Quota reset ngày tính theo **nửa đêm Pacific Time** (theo Gemini free-tier
 npm test
 ```
 
-**175/175 test pass** (27 suite) — gồm 38 test cho nhánh `upstream_mode=openai_compat` (kèm test cho `respect_agent_model` xoay đúng model), 3 test loader cho `respect_agent_model` mặc định `true`, 12 test `tests/signatureShim.test.js`, 4 test `tests/concurrency.test.js` cho persist bền với Windows EPERM (retry, self-heal, dọn tmp, safety-net) và 3 test `tests/abortOnDisconnect.test.js` cho abort upstream khi client ngắt non-stream.
+**187/187 test pass** (28 suite) — gồm 38 test cho nhánh `upstream_mode=openai_compat` (kèm test cho `respect_agent_model` xoay đúng model), 3 test loader cho `respect_agent_model` mặc định `true`, 12 test `tests/signatureShim.test.js`, 4 test `tests/concurrency.test.js` cho persist bền với Windows EPERM (retry, self-heal, dọn tmp, safety-net) và 7 test `tests/abortOnDisconnect.test.js` cho abort upstream khi client ngắt (3 non-stream + 4 stream trong giai đoạn MỞ stream).
 Kèm 10 test cho timeout byte đầu + circuit breaker theo model (timeout 504 giờ fallback
-sang model khác thay vì treo, request sau không thử lại model đang bị phạt).
+sang model khác thay vì treo, request sau không thử lại model đang bị phạt) và 5 test unit
+signal cho 2 hàm stream (`tests/geminiStream.test.js`, `tests/openaiClient.test.js`).
 
 ## Tài liệu khác
 

@@ -134,4 +134,36 @@ describe('callOpenAI / callOpenAIStream (mock global.fetch, real Response)', () 
     assert.equal(e.status, 504);
     assert.match(e.message, /first-byte timeout after 120ms/);
   });
+
+  it('callOpenAIStream: signal aborted sẵn -> 499, KHÔNG gửi fetch', async () => {
+    let fetched = false;
+    global.fetch = async () => { fetched = true; return jsonRes(200, {}); };
+    const aborter = new AbortController();
+    aborter.abort();
+    const e = await callOpenAIStream(KEY, MODEL, { messages: [], stream: true }, { signal: aborter.signal }).catch((x) => x);
+    assert.ok(e instanceof GeminiError, `expected GeminiError, got ${e && e.name}`);
+    assert.equal(e.status, 499, 'signal aborted sẵn -> 499 (client disconnected)');
+    assert.equal(fetched, false, 'không được gửi fetch khi signal đã aborted');
+  });
+
+  it('callOpenAIStream: abort khi đợi byte đầu -> 499 (không phải 504 first-byte timeout)', async () => {
+    global.fetch = async (url, init) => ({
+      ok: true,
+      status: 200,
+      body: new ReadableStream({
+        start(controller) {
+          init.signal.addEventListener('abort', () => {
+            controller.error(Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
+          });
+        },
+      }),
+    });
+    const aborter = new AbortController();
+    const p = callOpenAIStream(KEY, MODEL, { messages: [], stream: true }, { timeoutMs: 60000, firstByteMs: 60000, signal: aborter.signal });
+    setTimeout(() => aborter.abort(), 50);
+    const e = await p.catch((x) => x);
+    assert.ok(e instanceof GeminiError, `expected GeminiError, got ${e && e.name}: ${e && e.message}`);
+    assert.equal(e.status, 499, 'client ngắt khi đợi byte đầu -> 499, không phải 504');
+    assert.ok(!/timeout/i.test(e.message), 'message không được là timeout');
+  });
 });

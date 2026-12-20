@@ -204,4 +204,60 @@ describe('callGeminiStream (real, mock global.fetch)', () => {
     assert.ok(text.includes('"x"'), 'chunk đầu phải được forward bình thường');
     assert.ok(text.includes('late error'), 'error mid-stream vẫn được forward (xử lý ở router)');
   });
+
+  // ---- signal của client (abort-on-disconnect, kể cả giai đoạn MỞ stream) ----
+
+  it('signal aborted sẵn -> ném 499 ngay, KHÔNG gửi fetch', async () => {
+    let fetched = false;
+    global.fetch = async (url, init) => {
+      fetched = true;
+      return { ok: true, status: 200, body: hangUntilAbort(init.signal) };
+    };
+    const aborter = new AbortController();
+    aborter.abort();
+    const e = await callGeminiStream({ api_key: 'k1' }, { name: 'm' }, {}, { timeoutMs: 5000, signal: aborter.signal }).catch((x) => x);
+    assert.ok(e instanceof GeminiError, `expected GeminiError, got ${e && e.name}`);
+    assert.equal(e.status, 499, 'signal aborted sẵn -> 499 (client disconnected), không phải timeout');
+    assert.equal(fetched, false, 'không được gửi fetch khi signal đã aborted');
+  });
+
+  it('abort trong lúc đợi byte đầu -> 499 (KHÔNG phải 504 first-byte timeout)', async () => {
+    // Upstream treo trước byte đầu (giống test first-byte timeout) nhưng client ngắt
+    // trước khi timeout nổ — phải ra 499 để withFallback trả ngay, không fallback oan.
+    global.fetch = async (url, init) => ({ ok: true, status: 200, body: hangUntilAbort(init.signal) });
+    const aborter = new AbortController();
+    const p = callGeminiStream({ api_key: 'k1' }, { name: 'm' }, {}, { timeoutMs: 60000, firstByteMs: 60000, signal: aborter.signal });
+    setTimeout(() => aborter.abort(), 50);
+    const t0 = Date.now();
+    const e = await p.catch((x) => x);
+    assert.ok(e instanceof GeminiError, `expected GeminiError, got ${e && e.name}: ${e && e.message}`);
+    assert.equal(e.status, 499, 'client ngắt khi đợi byte đầu -> 499, không phải 504');
+    assert.ok(!/timeout/i.test(e.message), 'message không được là timeout');
+    assert.ok(Date.now() - t0 < 5000, 'phải fail ngay khi abort, không chờ hết timeout');
+  });
+
+  it('abort SAU chunk đầu (mid-stream) -> stream lỗi 499, không phải idle timeout', async () => {
+    global.fetch = async (url, init) => ({
+      ok: true,
+      status: 200,
+      body: new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"a":1}\n\n')); // chunk đầu tới ngay
+          init.signal.addEventListener('abort', () => {
+            controller.error(Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
+          });
+        },
+      }),
+    });
+    const aborter = new AbortController();
+    const res = await callGeminiStream({ api_key: 'k1' }, { name: 'm' }, {}, { timeoutMs: 60000, firstByteMs: 60000, signal: aborter.signal });
+    const reader = res.body.getReader();
+    const { value } = await reader.read();
+    assert.ok(Buffer.from(value).toString().includes('"a":1'), 'chunk đầu vẫn đọc bình thường');
+    aborter.abort();
+    await assert.rejects(
+      () => reader.read(),
+      (e) => e instanceof GeminiError && e.status === 499
+    );
+  });
 });
